@@ -156,9 +156,9 @@ class WiSafe2DeviceConnectivitySensor(WiSafe2DeviceBinarySensorBase):
         self._attr_unique_id = f"{device.device_id}_connectivity"
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return true if device is connected."""
-        return self._device.is_online
+        return self._device.is_online if self.coordinator.bridge_online else None
 
 
 class WiSafe2DeviceProblemSensor(WiSafe2DeviceBinarySensorBase):
@@ -178,16 +178,19 @@ class WiSafe2DeviceProblemSensor(WiSafe2DeviceBinarySensorBase):
         self._attr_unique_id = f"{device.device_id}_problem"
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return true if device has a problem."""
         # Problem if low battery, off base, or failed test
         battery_low = self._device.battery_status.lower() == "low"
-        off_base = self._device.base_status.lower() in ["removed", "off_base"]
+        off_base = self._device.base_status.lower() in ["off", "removed", "off_base", "missing"]
         test_failed = (
             self._device.last_test_result
             and "fail" in self._device.last_test_result.lower()
         )
-        return battery_low or off_base or test_failed
+        if battery_low or off_base or test_failed or self._device.is_online is False:
+            return True
+        # No complete supervision or live positive evidence: do not claim healthy.
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -196,7 +199,7 @@ class WiSafe2DeviceProblemSensor(WiSafe2DeviceBinarySensorBase):
         problems = []
         if self._device.battery_status.lower() == "low":
             problems.append("Low Battery")
-        if self._device.base_status.lower() in ["removed", "off_base"]:
+        if self._device.base_status.lower() in ["off", "removed", "off_base", "missing"]:
             problems.append("Off Base")
         if (
             self._device.last_test_result
@@ -222,19 +225,13 @@ class WiSafe2DeviceSmokeSensor(WiSafe2DeviceBinarySensorBase):
         """Initialize the sensor."""
         super().__init__(coordinator, config_entry, device)
         self._attr_unique_id = f"{device.device_id}_smoke"
+        if device.device_type == DEVICE_TYPE_HEAT:
+            self._attr_device_class = BinarySensorDeviceClass.HEAT
 
     @property
-    def is_on(self) -> bool:
-        """Return true if smoke/fire alarm is active.
-
-        Arduino event: "FIRE EMERGENCY"
-        """
-        event = self._device.last_event
-        if event:
-            event_upper = event.upper()
-            if "FIRE EMERGENCY" in event_upper:
-                return True
-        return False
+    def is_on(self) -> bool | None:
+        """Report received emergency evidence; silence is not an all-clear."""
+        return self._device.fire_active
 
 
 class WiSafe2DeviceCOSensor(WiSafe2DeviceBinarySensorBase):
@@ -254,14 +251,6 @@ class WiSafe2DeviceCOSensor(WiSafe2DeviceBinarySensorBase):
         self._attr_unique_id = f"{device.device_id}_co"
 
     @property
-    def is_on(self) -> bool:
-        """Return true if CO alarm is active.
-
-        Arduino event: "CARBON MONOXIDE EMERGENCY"
-        """
-        event = self._device.last_event
-        if event:
-            event_upper = event.upper()
-            if "CARBON MONOXIDE EMERGENCY" in event_upper:
-                return True
-        return False
+    def is_on(self) -> bool | None:
+        """Report received emergency evidence; silence is not an all-clear."""
+        return self._device.co_active
