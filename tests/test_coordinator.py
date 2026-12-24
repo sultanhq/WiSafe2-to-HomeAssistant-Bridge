@@ -195,3 +195,32 @@ class CoordinatorTests(IsolatedAsyncioTestCase):
             self.assertIsNone(self.d.is_online)
             self.assertFalse(self.d.fresh)
             self.assertEqual(self.c.max_gap_seconds, 99)
+
+    async def test_session_change_preserves_split_emergency(self):
+        # Arrange - each session boundary shares a read with the next frame.
+        for boundary in (
+            b'{"type":"bridge","event":"startup","protocol":2,"radio":"ready"}',
+            b'{"type":"error","code":"radio_init_failed"}',
+            b'{"type":"heartbeat","radio":"ready","uptime":42}',
+        ):
+            with self.subTest(boundary=boundary):
+                await self.c._process_line('{"heartBeat":"1"}')
+                self.d.fire_active = None
+                chunks = [boundary + b'\n{"type":"event","device":"4A',
+                          b'4304","event":"FIRE_EMERGENCY"}\n']
+                # Act: process each read exactly as the serial reader does.
+                for chunk in chunks:
+                    for line in self.c._frame_buffer.feed(chunk):
+                        await self.c._process_line(line.decode())
+                # Assert: the detector report survives intact.
+                self.assertTrue(self.d.fire_active)
+                self.assertEqual(self.c.rejected["invalid frame"], 0)
+
+    async def test_transport_loss_discards_partial_frame(self):
+        # Arrange - the old port closed halfway through a message.
+        self.c._frame_buffer.feed(b'{"device":"4A')
+        # Act: a new serial stream starts with a complete heartbeat.
+        self.c._invalidate_transport()
+        frames = self.c._frame_buffer.feed(b'{"heartBeat":"2"}\n')
+        # Assert: bytes from different connections never mix.
+        self.assertEqual(frames, [b'{"heartBeat":"2"}'])
