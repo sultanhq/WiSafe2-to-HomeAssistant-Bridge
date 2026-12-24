@@ -218,12 +218,17 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
                              timeout=0.1, exclusive=True)
 
     def _invalidate_transport(self) -> None:
+        """Discard pending bytes only when the serial stream ends."""
+        self._frame_buffer = LineBuffer()
+        self._invalidate_session()
+
+    def _invalidate_session(self) -> None:
+        """Keep bytes already buffered after the session boundary."""
         self._last_activity = None
         self._last_heartbeat = None
         self.radio_ready = None
         self.protocol_version = None
         self.firmware_version = None
-        self._frame_buffer = LineBuffer()
         for device in self.devices.values():
             device.fresh = False
             device.is_online = None
@@ -284,13 +289,13 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             _LOGGER.debug("Rejected WiSafe2 frame: %s", err)
             return
         if self.protocol_version is not None and version != self.protocol_version:
-            self._invalidate_transport()
+            self._invalidate_session()
         self.protocol_version = version
         # An unsolicited startup is a new radio session.
         if (kind == "bridge" and data.get("event") == "startup") or (
             kind == "error" and data.get("code") == "radio_init_failed"
         ):
-            self._invalidate_transport()
+            self._invalidate_session()
             self.protocol_version = version
         now = monotonic()
         if self._last_activity is not None:
