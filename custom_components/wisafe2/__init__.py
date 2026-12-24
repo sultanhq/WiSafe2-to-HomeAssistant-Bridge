@@ -39,10 +39,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.data.get(CONF_BAUD_RATE, DEFAULT_BAUD_RATE),
     )
 
-    # Start serial connection
-    if not await coordinator.async_start():
-        return False
-
     # Add configured devices
     devices = entry.options.get("devices", [])
     for device_config in devices:
@@ -51,6 +47,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             model_id=device_config.get("model"),
             name=device_config.get("name"),
         )
+
+    await coordinator.async_restore()
 
     # Store coordinator
     hass.data[DOMAIN][entry.entry_id] = coordinator
@@ -82,6 +80,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Listen for options updates
     entry.async_on_unload(entry.add_update_listener(async_update_options))
+
+    # Start receiving only after configured entities exist.
+    if not await coordinator.async_start():
+        await hass.config_entries.async_unload_platforms(entry, PLATFORMS_LIST)
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        return False
 
     # Perform first refresh
     await coordinator.async_refresh()
