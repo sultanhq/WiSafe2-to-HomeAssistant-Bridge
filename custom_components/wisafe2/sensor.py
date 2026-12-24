@@ -45,6 +45,7 @@ async def async_setup_entry(
             WiSafe2DeviceEventSensor(coordinator, config_entry, device),
             WiSafe2DeviceTestResultSensor(coordinator, config_entry, device),
             WiSafe2DeviceLastSeenSensor(coordinator, config_entry, device),
+            WiSafe2DeviceLastSuccessfulTestSensor(coordinator, config_entry, device),
         ])
 
     async_add_entities(entities)
@@ -58,6 +59,7 @@ async def async_setup_entry(
             WiSafe2DeviceEventSensor(coordinator, config_entry, device),
             WiSafe2DeviceTestResultSensor(coordinator, config_entry, device),
             WiSafe2DeviceLastSeenSensor(coordinator, config_entry, device),
+            WiSafe2DeviceLastSuccessfulTestSensor(coordinator, config_entry, device),
         ])
 
     config_entry.async_on_unload(
@@ -94,6 +96,22 @@ class WiSafe2BridgeStatusSensor(CoordinatorEntity, SensorEntity):
         return "Online" if self.coordinator.bridge_online else "Offline"
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        c = self.coordinator
+        return {
+            "monitoring_mode": "passive",
+            "bridge_radio_id": c.bridge_radio_id,
+            "protocol_version": c.protocol_version,
+            "firmware_version": c.firmware_version,
+            "radio_ready": c.radio_ready,
+            "rejected_messages": sum(c.rejected.values()),
+            "rejection_reasons": dict(c.rejected),
+            "max_gap_seconds": round(c.max_gap_seconds, 2),
+            "reconnects": c.reconnects,
+            "unconfigured_devices": dict(c.unconfigured_devices),
+        }
+
+    @property
     def icon(self) -> str:
         """Return the icon."""
         if self.coordinator.bridge_online:
@@ -123,7 +141,7 @@ class WiSafe2BridgeMessageSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self) -> str | None:
         """Return the last message."""
-        return self.coordinator.last_message
+        return (self.coordinator.last_message or "")[:255] or None
 
 
 class WiSafe2BridgeRawDataSensor(CoordinatorEntity, SensorEntity):
@@ -149,7 +167,7 @@ class WiSafe2BridgeRawDataSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self) -> str | None:
         """Return the raw data."""
-        return self.coordinator.raw_data
+        return (self.coordinator.raw_data or "")[:255] or None
 
 
 class WiSafe2DeviceSensorBase(CoordinatorEntity, SensorEntity):
@@ -180,6 +198,9 @@ class WiSafe2DeviceSensorBase(CoordinatorEntity, SensorEntity):
         """Return extra state attributes."""
         return {
             ATTR_DEVICE_ID: self._device.device_id,
+            "historical": True,
+            "heard_this_session": self._device.fresh,
+            "last_seen": self._device.last_seen.isoformat() if self._device.last_seen else None,
         }
 
 
@@ -240,9 +261,9 @@ class WiSafe2DeviceBaseSensor(WiSafe2DeviceSensorBase):
     def icon(self) -> str:
         """Return the icon based on base status."""
         status = self._device.base_status.lower()
-        if status == "attached" or status == "on_base":
+        if status in ("on", "attached", "on_base"):
             return "mdi:home"
-        elif status == "removed" or status == "off_base":
+        elif status in ("off", "removed", "off_base", "missing"):
             return "mdi:home-alert"
         return "mdi:home-outline"
 
@@ -330,3 +351,19 @@ class WiSafe2DeviceLastSeenSensor(WiSafe2DeviceSensorBase):
     def native_value(self) -> datetime | None:
         """Return the last seen timestamp."""
         return self._device.last_seen
+
+
+class WiSafe2DeviceLastSuccessfulTestSensor(WiSafe2DeviceSensorBase):
+    """Historical physical detector test timestamp, never a bridge command result."""
+
+    _attr_name = "Last Successful Test"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:clipboard-check"
+
+    def __init__(self, coordinator, config_entry, device):
+        super().__init__(coordinator, config_entry, device)
+        self._attr_unique_id = f"{device.device_id}_last_successful_test"
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self._device.last_successful_test
