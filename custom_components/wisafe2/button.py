@@ -6,6 +6,7 @@ from typing import Any
 from homeassistant.components.button import ButtonEntity, ButtonDeviceClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -40,6 +41,11 @@ class WiSafe2ButtonBase(CoordinatorEntity, ButtonEntity):
 
     _attr_has_entity_name = True
 
+    @property
+    def available(self) -> bool:
+        """Preserve registered IDs but never enable radio commands in passive mode."""
+        return False
+
     def __init__(
         self,
         coordinator: WiSafe2Coordinator,
@@ -71,7 +77,7 @@ class WiSafe2TestCOButton(WiSafe2ButtonBase):
 
     async def async_press(self) -> None:
         """Handle the button press."""
-        await self.coordinator.async_test_co()
+        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
 
 
 class WiSafe2TestSmokeButton(WiSafe2ButtonBase):
@@ -92,7 +98,7 @@ class WiSafe2TestSmokeButton(WiSafe2ButtonBase):
 
     async def async_press(self) -> None:
         """Handle the button press."""
-        await self.coordinator.async_test_smoke()
+        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
 
 
 class WiSafe2TestAllButton(WiSafe2ButtonBase):
@@ -113,7 +119,7 @@ class WiSafe2TestAllButton(WiSafe2ButtonBase):
 
     async def async_press(self) -> None:
         """Handle the button press."""
-        await self.coordinator.async_test_all()
+        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
 
 
 class WiSafe2SilenceCOButton(WiSafe2ButtonBase):
@@ -133,7 +139,7 @@ class WiSafe2SilenceCOButton(WiSafe2ButtonBase):
 
     async def async_press(self) -> None:
         """Handle the button press."""
-        await self.coordinator.async_silence_co()
+        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
 
 
 class WiSafe2SilenceSmokeButton(WiSafe2ButtonBase):
@@ -153,7 +159,7 @@ class WiSafe2SilenceSmokeButton(WiSafe2ButtonBase):
 
     async def async_press(self) -> None:
         """Handle the button press."""
-        await self.coordinator.async_silence_smoke()
+        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
 
 
 class WiSafe2GetPairingButton(WiSafe2ButtonBase):
@@ -174,7 +180,7 @@ class WiSafe2GetPairingButton(WiSafe2ButtonBase):
 
     async def async_press(self) -> None:
         """Handle the button press."""
-        await self.coordinator.async_get_pairing()
+        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
 
 
 class WiSafe2StartPairingButton(WiSafe2ButtonBase):
@@ -195,4 +201,4 @@ class WiSafe2StartPairingButton(WiSafe2ButtonBase):
 
     async def async_press(self) -> None:
         """Handle the button press."""
-        await self.coordinator.async_start_pairing()
+        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")

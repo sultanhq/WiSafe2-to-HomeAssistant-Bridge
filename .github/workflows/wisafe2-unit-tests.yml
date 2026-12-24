@@ -1,0 +1,17 @@
+name: WiSafe2 passive protocol tests
+on:
+  pull_request:
+  push:
+    branches: [master, 'feature/v1.1.1']
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m compileall -q custom_components
+      - run: python -m unittest discover -s tests -v

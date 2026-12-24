@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import Counter, deque
+from time import monotonic
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -15,6 +17,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.storage import Store
+from .protocol import LineBuffer, decode
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -57,7 +61,11 @@ class WiSafe2Device:
         self.base_status: str = "unknown"
         self.last_event: str | None = None
         self.last_test_result: str | None = None
-        self.is_online: bool = True
+        self.is_online: bool | None = None
+        self.fresh = False
+        self.last_successful_test: datetime | None = None
+        self.fire_active: bool | None = None
+        self.co_active: bool | None = None
 
         if model_id:
             model_id_upper = model_id.upper()
@@ -69,6 +77,8 @@ class WiSafe2Device:
     def update_from_message(self, data: dict[str, Any]) -> None:
         """Update device state from a parsed message."""
         self.last_seen = dt_util.utcnow()
+        self.fresh = True
+        self.is_online = True
 
         if "battery" in data:
             self.battery_status = data["battery"]
@@ -112,6 +122,20 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         self._raw_data: str | None = None
         self._last_message: str | None = None
         self._suppress_reload = False
+        self.protocol_version: int | None = None
+        self.firmware_version: str | None = None
+        self.radio_ready: bool | None = None
+        self._last_activity: float | None = None
+        self.bridge_radio_id = str(config_entry.options.get("bridge_radio_id", "a5b813")).lower()
+        self.rejected = Counter()
+        self.recent_frames = deque(maxlen=32)
+        self.unconfigured_devices: dict[str, str | None] = {}
+        self._store = Store(hass, 1, f"wisafe2.{config_entry.entry_id}")
+        self._stored: dict = {}
+        self._frame_buffer = LineBuffer()
+        self._last_gap_seconds: float | None = None
+        self.max_gap_seconds = 0.0
+        self.reconnects = 0
 
         # Create bridge device
         self._bridge_device = WiSafe2Device("bridge", None)
@@ -121,9 +145,12 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
     @property
     def bridge_online(self) -> bool:
         """Return if bridge is online."""
-        if self._last_heartbeat is None:
-            return False
-        return (dt_util.utcnow() - self._last_heartbeat).total_seconds() < HEARTBEAT_TIMEOUT
+        return (
+            self._serial is not None
+            and self._last_activity is not None
+            and monotonic() - self._last_activity < HEARTBEAT_TIMEOUT
+            and self.radio_ready is not False
+        )
 
     @property
     def devices(self) -> dict[str, WiSafe2Device]:
@@ -146,136 +173,198 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         return self._last_message
 
     async def async_start(self) -> bool:
-        """Start the serial connection and reader."""
+        """Open the port and start passive receiving."""
         try:
             self._serial = await self.hass.async_add_executor_job(
                 self._open_serial_connection
             )
-            self._running = True
-            self._read_task = self.hass.async_create_task(self._async_read_serial())
-            _LOGGER.info("WiSafe2 bridge connected on %s", self.serial_port)
-            return True
         except Exception as err:
             _LOGGER.error("Failed to connect to WiSafe2 bridge: %s", err)
             return False
+        self._running = True
+        self._read_task = self.hass.async_create_task(self._async_read_serial())
+        return True
+
+    async def async_restore(self) -> None:
+        """Restore historical evidence, never live connectivity or clear status."""
+        self._stored = await self._store.async_load() or {}
+        for device in self.devices.values():
+            saved = self._stored.get(device.device_id, {})
+            for key in ("last_seen", "last_successful_test"):
+                value = saved.get(key)
+                if isinstance(value, str):
+                    setattr(device, key, dt_util.parse_datetime(value))
+            for key in ("battery_status", "base_status", "last_event", "last_test_result"):
+                value = saved.get(key)
+                if isinstance(value, str):
+                    setattr(device, key, value)
+            for key in ("fire_active", "co_active"):
+                if saved.get(key) is True:
+                    setattr(device, key, True)
+
+    def _save_history(self) -> None:
+        for device in self.devices.values():
+            record = {key: getattr(device, key) for key in (
+                "battery_status", "base_status", "last_event", "last_test_result",
+                "fire_active", "co_active")}
+            for key in ("last_seen", "last_successful_test"):
+                value = getattr(device, key)
+                record[key] = value.isoformat() if value else None
+            self._stored[device.device_id] = record
+        self._store.async_delay_save(lambda: self._stored, 5)
 
     def _open_serial_connection(self) -> serial.Serial:
-        """Open serial connection (runs in executor)."""
-        return serial.Serial(
-            port=self.serial_port,
-            baudrate=self.baud_rate,
-            timeout=0.1,
-        )
+        return serial.Serial(port=self.serial_port, baudrate=self.baud_rate,
+                             timeout=0.1, exclusive=True)
+
+    def _invalidate_transport(self) -> None:
+        """Discard pending bytes only when the serial stream ends."""
+        self._frame_buffer = LineBuffer()
+        self._invalidate_session()
+
+    def _invalidate_session(self) -> None:
+        """Keep bytes already buffered after the session boundary."""
+        self._last_activity = None
+        self._last_heartbeat = None
+        self.radio_ready = None
+        self.protocol_version = None
+        self.firmware_version = None
+        for device in self.devices.values():
+            device.fresh = False
+            device.is_online = None
 
     async def async_stop(self) -> None:
-        """Stop the serial connection and reader."""
         self._running = False
+        # Read has a short timeout; allow the worker to finish before closing.
         if self._read_task:
-            self._read_task.cancel()
-            try:
-                await self._read_task
-            except asyncio.CancelledError:
-                pass
+            await self._read_task
         if self._serial:
             await self.hass.async_add_executor_job(self._serial.close)
             self._serial = None
-        _LOGGER.info("WiSafe2 bridge disconnected")
+        await self._store.async_save(self._stored)
+        self._invalidate_transport()
 
     async def _async_read_serial(self) -> None:
-        """Read data from serial port."""
-        buffer = ""
+        backoff = 1
         while self._running:
             try:
-                if self._serial and self._serial.in_waiting:
-                    data = await self.hass.async_add_executor_job(
-                        self._serial.readline
-                    )
-                    if data:
-                        try:
-                            line = data.decode("utf-8").strip()
-                            if line:
-                                self._raw_data = line
-                                await self._process_line(line)
-                        except UnicodeDecodeError:
-                            _LOGGER.debug("Failed to decode serial data")
-                else:
-                    await asyncio.sleep(0.1)
-            except Exception as err:
-                _LOGGER.error("Error reading serial: %s", err)
-                await asyncio.sleep(1)
+                if self._serial is None:
+                    self._serial = await self.hass.async_add_executor_job(
+                        self._open_serial_connection)
+                    self.reconnects += 1
+                chunk = await self.hass.async_add_executor_job(self._serial.read, 256)
+            except (serial.SerialException, OSError) as err:
+                _LOGGER.warning("WiSafe2 serial connection failed: %s", err)
+                port, self._serial = self._serial, None
+                if port:
+                    try:
+                        await self.hass.async_add_executor_job(port.close)
+                    except (serial.SerialException, OSError):
+                        pass
+                self._invalidate_transport()
+                self.async_set_updated_data(await self._async_update_data())
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 10)
+                continue
+            if chunk:
+                backoff = 1
+                previous = self._frame_buffer.overflows
+                for raw in self._frame_buffer.feed(chunk):
+                    try:
+                        line = raw.decode("utf-8")
+                        await self._process_line(line)
+                    except UnicodeDecodeError:
+                        self.rejected["invalid UTF-8"] += 1
+                    except Exception:
+                        self.rejected["processing error"] += 1
+                        _LOGGER.exception("Failed to process WiSafe2 frame")
+                self.rejected["oversize frame"] += self._frame_buffer.overflows - previous
 
     async def _process_line(self, line: str) -> None:
-        """Process a line of data from the bridge."""
+        self._raw_data = line
         try:
-            # Try to parse as JSON
-            if line.startswith("{"):
-                data = json.loads(line)
-                await self._handle_json_message(data)
-            else:
-                _LOGGER.debug("Non-JSON data received: %s", line)
-        except json.JSONDecodeError:
-            _LOGGER.debug("Invalid JSON: %s", line)
+            version, kind, data = decode(line)
+        except (ValueError, TypeError) as err:
+            self.rejected["invalid frame"] += 1
+            _LOGGER.debug("Rejected WiSafe2 frame: %s", err)
+            return
+        if self.protocol_version is not None and version != self.protocol_version:
+            self._invalidate_session()
+        self.protocol_version = version
+        # An unsolicited startup is a new radio session.
+        if (kind == "bridge" and data.get("event") == "startup") or (
+            kind == "error" and data.get("code") == "radio_init_failed"
+        ):
+            self._invalidate_session()
+            self.protocol_version = version
+        now = monotonic()
+        if self._last_activity is not None:
+            self._last_gap_seconds = now - self._last_activity
+            self.max_gap_seconds = max(self.max_gap_seconds, self._last_gap_seconds)
+            if self._last_gap_seconds >= HEARTBEAT_TIMEOUT:
+                for device in self.devices.values():
+                    device.fresh = False
+                    device.is_online = None
+        self._last_activity = now
+        if data.get("radio") in ("ready", "not_ready"):
+            self.radio_ready = data["radio"] == "ready"
+        if kind == "error" and data.get("code") == "radio_init_failed":
+            self.radio_ready = False
+        if self.radio_ready is False:
+            for device in self.devices.values():
+                device.fresh = False
+                device.is_online = None
+        if kind == "heartbeat":
+            self._last_heartbeat = dt_util.utcnow()
+        if kind in ("bridge", "status") and isinstance(data.get("firmware"), str):
+            self.firmware_version = data["firmware"][:64]
+        self._bridge_online = self.bridge_online
+        self._bridge_device.last_seen = dt_util.utcnow()
+        self._last_message = line
+        self.recent_frames.append({"received": dt_util.utcnow().isoformat(), "frame": line})
+        if kind == "event":
+            await self._handle_json_message(data)
+        self.async_set_updated_data(await self._async_update_data())
 
     async def _handle_json_message(self, data: dict[str, Any]) -> None:
-        """Handle a parsed JSON message from Arduino.
-
-        Arduino JSON formats:
-        - Heartbeat: {"heartBeat":"0"}
-        - Test: {"device":"AD1A05", "model":"0401", "event":"FIRE TEST", "result":"PASS", "base":"ON", "battery":"OK"}
-        - Emergency: {"device":"AD1A05", "event":"FIRE EMERGENCY", "base":"ON"}
-        - Status: {"device":"AD1A05", "model":"0401", "base":"ON", "battery":"OK"}
-        - Missing: {"device":"AD1A05", "event":"MISSING", "base":"MISSING", "battery":"MISSING"}
-        - Silence: {"device":"AD1A05", "event":"SILENCE", "base":"ON"}
-        """
-        self._last_message = json.dumps(data)
-
-        # Check for heartbeat (Arduino uses "heartBeat" with capital B)
-        if "heartBeat" in data:
-            self._last_heartbeat = dt_util.utcnow()
-            self._bridge_online = True
-            self._bridge_device.last_seen = self._last_heartbeat
-            self._bridge_device.is_online = True
-            _LOGGER.debug("Heartbeat received: %s", data.get("heartBeat"))
-            self.async_set_updated_data(data)
+        device_id = data["device"]
+        if device_id == self.bridge_radio_id:
+            # Legacy bridge-generated test PASS is not physical detector evidence.
             return
-
-        # Check for device messages (Arduino uses "device" key with uppercase hex)
-        device_id = data.get("device")
-        if device_id:
-            # Normalize device ID to lowercase
-            device_id = device_id.lower()
-
-            # Get or create device
-            is_new = device_id not in self._devices
-            if is_new:
-                model_id = data.get("model")
-                self._devices[device_id] = WiSafe2Device(device_id, model_id)
-                _LOGGER.info("Discovered new WiSafe2 device: %s", device_id)
-
-            device = self._devices[device_id]
-            device.update_from_message(data)
-
-            # Update model if provided
-            if data.get("model") and not device.model_id:
-                model_id = data.get("model")
-                device.model_id = model_id
-                model_id_upper = model_id.upper()
-                if model_id_upper in DEVICE_MODELS:
-                    model_info = DEVICE_MODELS[model_id_upper]
-                    if not device.name or device.name == f"WiSafe2 Alarm {device_id}":
-                        device.name = model_info["name"]
-                    device.device_type = model_info["type"]
-
-            if is_new:
+        if device_id not in self._devices:
+            # FireAngle-style observer: do not silently enrol unidentified radios.
+            if len(self.unconfigured_devices) < 128:
+                self.unconfigured_devices[device_id] = data.get("model")
+            if self.config_entry.options.get("auto_discover", False) and data.get("event") != "MISSING":
+                self.add_device(device_id, data.get("model"))
                 await self._async_auto_add_device(device_id, data.get("model"))
-
-            # Handle event-based messages
-            event = data.get("event", "")
-            if event:
-                await self._handle_device_event(device, event, data)
-
-        # Trigger update for listeners
-        self.async_set_updated_data(data)
+                self.unconfigured_devices.pop(device_id, None)
+            else:
+                # Never drop emergency evidence solely because the ID is unfamiliar.
+                if "EMERGENCY" in data.get("event", ""):
+                    await self._handle_device_event(WiSafe2Device(device_id, data.get("model")),
+                                                    data["event"], data)
+                return
+        device = self._devices[device_id]
+        event = data.get("event", "")
+        if event == "MISSING":
+            # A supervision report is not proof the missing detector transmitted.
+            device.fresh = False
+            device.last_event = event
+            if "base" in data:
+                device.base_status = data["base"]
+            if "battery" in data:
+                device.battery_status = data["battery"]
+        else:
+            device.update_from_message(data)
+        if data.get("model") and not device.model_id:
+            device.model_id = data["model"]
+            info = DEVICE_MODELS.get(device.model_id)
+            if info:
+                device.device_type = info["type"]
+        if event:
+            await self._handle_device_event(device, event, data)
+        self._save_history()
 
     async def _handle_device_event(
         self, device: WiSafe2Device, event: str, data: dict[str, Any]
@@ -294,6 +383,8 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         if "TEST" in event_upper:
             result = data.get("result", "unknown")
             device.last_test_result = f"{event}: {result}"
+            if result == "PASS" and event_upper in ("FIRE TEST", "CARBON MONOXIDE TEST", "TEST"):
+                device.last_successful_test = dt_util.utcnow()
             device.last_event = event
             _LOGGER.info(
                 "Test result from %s: %s - %s",
@@ -305,7 +396,12 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         # Emergency events
         elif "EMERGENCY" in event_upper:
             device.last_event = event
-            event_type = "FIRE" if "FIRE" in event_upper else "CO"
+            event_type = ("FIRE" if event_upper == "FIRE EMERGENCY" else
+                          "CO" if event_upper == "CARBON MONOXIDE EMERGENCY" else "UNKNOWN")
+            if event_type == "FIRE":
+                device.fire_active = True
+            elif event_type == "CO":
+                device.co_active = True
             _LOGGER.warning(
                 "EMERGENCY from %s: %s",
                 device.device_id,
@@ -326,6 +422,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         # Silence events
         elif "SILENCE" in event_upper:
             device.last_event = event
+            # Silence does not prove absence of smoke or CO.
             _LOGGER.info("Silence from %s", device.device_id)
 
         # Missing device events
@@ -352,6 +449,9 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         if not self.bridge_online and self._bridge_online:
             self._bridge_online = False
             self._bridge_device.is_online = False
+            for device in self.devices.values():
+                device.fresh = False
+                device.is_online = None
             _LOGGER.warning("WiSafe2 bridge appears offline")
 
         return {
@@ -374,19 +474,8 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
 
     async def async_send_command(self, command: str) -> bool:
         """Send a command to the bridge."""
-        if not self._serial or not self._running:
-            _LOGGER.error("Cannot send command: bridge not connected")
-            return False
-
-        try:
-            await self.hass.async_add_executor_job(
-                self._serial.write, command.encode("utf-8")
-            )
-            _LOGGER.debug("Sent command: %s", command)
-            return True
-        except Exception as err:
-            _LOGGER.error("Failed to send command: %s", err)
-            return False
+        _LOGGER.warning("WiSafe2 is in passive monitoring mode; command blocked")
+        return False
 
     async def async_test_co(self) -> bool:
         """Send CO test command."""
@@ -431,6 +520,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         name: str | None = None,
     ) -> WiSafe2Device:
         """Manually add a device."""
+        device_id = device_id.lower()
         if device_id not in self._devices:
             device = WiSafe2Device(device_id, model_id)
             if name:
