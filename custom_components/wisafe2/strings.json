@@ -52,7 +52,13 @@
         "title": "WiSafe2 Options",
         "description": "Currently configured: {device_count} device(s) ({device_list})",
         "data": {
-          "action": "Action"
+          "action": "Action",
+          "auto_discover": "Automatically register observed detectors",
+          "bridge_radio_id": "Bridge radio ID"
+        },
+        "data_description": {
+          "auto_discover": "Off by default. Observe unknown IDs without adding entities; enable to retain legacy auto-discovery.",
+          "bridge_radio_id": "Six-digit ID of the donor radio; excluded from physical detector test results."
         }
       },
       "add_device": {
