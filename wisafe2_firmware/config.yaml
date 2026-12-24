@@ -1,0 +1,17 @@
+name: WiSafe2 Nano Protocol 2
+version: "1.1.2"
+slug: wisafe2_nano_v2
+description: Compile, probe or upgrade one connected WiSafe2 Nano
+arch: [amd64, aarch64]
+startup: once
+boot: manual_only
+init: false
+uart: true
+udev: true
+homeassistant_api: true
+options:
+  action: compile
+  confirm_port: ""
+schema:
+  action: list(compile|probe|flash)
+  confirm_port: str

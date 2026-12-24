@@ -89,6 +89,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Perform first refresh
     await coordinator.async_refresh()
+    from .maintenance import register
+    register(hass)
 
     return True
 
@@ -104,6 +106,8 @@ async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    if getattr(hass.data[DOMAIN][entry.entry_id], "maintenance", None):
+        return False
     # Unload platforms
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS_LIST)
 

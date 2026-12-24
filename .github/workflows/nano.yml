@@ -1,0 +1,13 @@
+name: Nano firmware
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t nano-test wisafe2_firmware
+      - run: |
+          echo '{"action":"compile"}' > "$RUNNER_TEMP/options.json"
+          docker run --rm --network none -v "$RUNNER_TEMP/options.json:/data/options.json:ro" --entrypoint python3 nano-test /opt/wisafe2/app/nano.py
