@@ -5,9 +5,10 @@ import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     DOMAIN,
@@ -16,6 +17,7 @@ from .const import (
     DEFAULT_BAUD_RATE,
     PLATFORMS,
 )
+from .cleanup import LEGACY_IDS, cleanup
 from .coordinator import WiSafe2Coordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,7 +43,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Add configured devices
     devices = entry.options.get("devices", [])
-    for device_config in devices:
+    excluded = {coordinator.bridge_radio_id}
+    if coordinator.bridge_radio_id == "a5b813":
+        excluded.update(key for key in LEGACY_IDS if len(key) != 6)
+    valid = [d for d in devices if d["device_id"].lower() not in excluded]
+    if len(valid) != len(devices):
+        hass.config_entries.async_update_entry(entry, options={**entry.options, "devices": valid})
+    for device_config in valid:
         coordinator.add_device(
             device_id=device_config["device_id"],
             model_id=device_config.get("model"),
@@ -55,7 +63,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Register the bridge device
     device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(
+    cleanup(entry, coordinator, device_registry, er.async_get(hass))
+    coordinator._save_history()
+    if coordinator.retired:
+        await coordinator._store.async_save(coordinator._stored)
+    bridge = device_registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, "bridge")},
         manufacturer="FireAngel / DIY",
@@ -63,6 +75,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         name="WiSafe2 Bridge",
         sw_version="1.0.0",
     )
+
+    coordinator.bridge_registry_id = bridge.id
 
     # Register alarm devices
     for device_id, device in coordinator.devices.items():
@@ -72,7 +86,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             manufacturer="FireAngel",
             model=device.name or "Unknown Model",
             name=device.name or f"WiSafe2 Alarm {device_id}",
-            via_device=(DOMAIN, "bridge"),
+            via_device_id=bridge.id,
         )
 
     # Set up platforms
@@ -86,6 +100,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await hass.config_entries.async_unload_platforms(entry, PLATFORMS_LIST)
         hass.data[DOMAIN].pop(entry.entry_id, None)
         return False
+
+    async def shutdown(event):
+        await coordinator.async_stop()
+
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown))
 
     # Perform first refresh
     await coordinator.async_refresh()

@@ -128,7 +128,6 @@ class WiSafe2DeviceBinarySensorBase(CoordinatorEntity, BinarySensorEntity):
             manufacturer="FireAngel",
             model=device.name or "Unknown Model",
             name=device.name or f"WiSafe2 Alarm {device.device_id}",
-            via_device=(DOMAIN, "bridge"),
         )
 
     @property
@@ -136,6 +135,13 @@ class WiSafe2DeviceBinarySensorBase(CoordinatorEntity, BinarySensorEntity):
         """Return extra state attributes."""
         return {
             ATTR_DEVICE_ID: self._device.device_id,
+            "bridge_online": self.coordinator.bridge_online,
+            "heard_this_session": self._device.fresh,
+            "last_seen": self._device.last_seen.isoformat() if self._device.last_seen else None,
+            "reported_missing": self._device.missing,
+            "last_known_connectivity": ("missing" if self._device.missing else
+                                        "seen" if self._device.last_seen else "unknown"),
+            "missing_since": self._device.missing_since.isoformat() if self._device.missing_since else None,
         }
 
 
@@ -196,7 +202,7 @@ class WiSafe2DeviceProblemSensor(WiSafe2DeviceBinarySensorBase):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return extra state attributes."""
         attrs = super().extra_state_attributes
-        problems = []
+        problems = ["Reported missing"] if self._device.missing else []
         if self._device.battery_status.lower() == "low":
             problems.append("Low Battery")
         if self._device.base_status.lower() in ["off", "removed", "off_base", "missing"]:
@@ -226,6 +232,7 @@ class WiSafe2DeviceSmokeSensor(WiSafe2DeviceBinarySensorBase):
         super().__init__(coordinator, config_entry, device)
         self._attr_unique_id = f"{device.device_id}_smoke"
         if device.device_type == DEVICE_TYPE_HEAT:
+            self._attr_name = "Heat"
             self._attr_device_class = BinarySensorDeviceClass.HEAT
 
     @property

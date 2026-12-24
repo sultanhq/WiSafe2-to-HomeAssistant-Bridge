@@ -224,3 +224,70 @@ class CoordinatorTests(IsolatedAsyncioTestCase):
         frames = self.c._frame_buffer.feed(b'{"heartBeat":"2"}\n')
         # Assert: bytes from different connections never mix.
         self.assertEqual(frames, [b'{"heartBeat":"2"}'])
+
+    async def test_supervision_persists_across_protocols(self):
+        # Arrange - real readings followed by the legacy D2 representation.
+        await self.c._process_line('{"device":"4A4304","event":"TEST","result":"PASS","battery":"LOW","base":"ON"}')
+        seen = self.d.last_seen
+        await self.c._process_line('{"device":"4A4304","event":"MISSING","base":"MISSING","battery":"MISSING"}')
+        # Act - restore on a new coordinator and receive only a bridge heartbeat.
+        c = self.mod.WiSafe2Coordinator(self.hass, self.entry, "/unused", 115200)
+        d = c.add_device("4a4304")
+        c._serial = object()
+        c._store.saved = self.c._store.saved
+        await c.async_restore()
+        await c._process_line('{"type":"heartbeat","radio":"ready"}')
+        # Assert - no false recovery and no replay of the missing event.
+        self.assertIs(d.is_online, False)
+        self.assertEqual(d.missing_since, self.d.missing_since)
+        self.assertIsNotNone(d.missing_since)
+        self.assertEqual((d.last_seen, d.battery_status, d.base_status), (seen, "LOW", "ON"))
+        self.hass.bus.async_fire.assert_called_once()
+        # Act - receive an actual detector report.
+        await c._process_line('{"type":"event","device":"4A4304","event":"TEST","result":"PASS"}')
+        # Assert - recovery persists without implying a fire all-clear.
+        self.assertTrue(d.is_online)
+        self.assertFalse(c._store.saved["4a4304"]["missing"])
+        self.assertIsNone(d.missing_since)
+        self.assertIsNone(d.fire_active)
+
+    async def test_upgrade_old_missing_record(self):
+        # Arrange - previous Store schema with no missing timestamp.
+        self.c._store.saved = {"4a4304": {"last_event": "MISSING", "fire_active": True}}
+        # Act - reload and reconnect.
+        await self.c.async_restore()
+        self.c._invalidate_session()
+        await self.c._process_line('{"heartBeat":"2"}')
+        # Assert - retain both warnings without inventing a timestamp.
+        self.assertTrue(self.d.missing and self.d.fire_active)
+        self.assertIsNone(self.d.missing_since)
+        self.assertIs(self.d.is_online, False)
+
+    async def test_cleanup_and_rediscovery(self):
+        # Arrange - include genuine, shared and user-disabled records.
+        migration = importlib.import_module("wisafe_test.cleanup")
+        keys = migration.LEGACY_IDS | {"4a4304", "707401", "abcdef", "bridge"}
+        devices = mock.Mock()
+        entities = mock.Mock()
+        devices.devices = {k: SimpleNamespace(id=k, identifiers={("wisafe2", k)},
+            config_entries={"test"}, disabled_by="integration", connections=set()) for k in keys}
+        entities.entities = {k: SimpleNamespace(device_id=k, entity_id=k, unique_id=k+"_base",
+            platform="wisafe2", config_entry_id="test") for k in keys}
+        devices.devices["a5813"].disabled_by = "user"
+        devices.devices["ab813"].config_entries.add("second")
+        entities.entities["a5b81"].platform = "other"
+        self.c._stored = {k: {} for k in keys}
+        self.entry.options["auto_discover"] = True
+        # Act - migrate and receive a retired ID with emergency evidence.
+        migration.cleanup(self.entry, self.c, devices, entities)
+        self.c._save_history()
+        await self.c._process_line('{"device":"efa5b8","event":"FIRE EMERGENCY"}')
+        # Assert - no enrolment, but emergency evidence still dispatches.
+        expected = {"a5b13", "a5b813", "efa5b8"}
+        self.assertEqual(self.c.retired, expected)
+        self.assertEqual(set(self.c._stored["_retired"]), expected)
+        self.assertTrue(expected.isdisjoint(self.c._stored))
+        self.assertNotIn("efa5b8", self.c.devices)
+        self.hass.bus.async_fire.assert_called_once()
+        for op in (devices.async_remove_device, entities.async_remove):
+            self.assertEqual({call.args[0] for call in op.call_args_list}, expected)
