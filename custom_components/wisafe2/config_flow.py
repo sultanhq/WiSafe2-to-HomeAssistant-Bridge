@@ -18,6 +18,8 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
+from .protocol import HEX_ID
+
 from .const import (
     DOMAIN,
     CONF_SERIAL_PORT,
@@ -165,7 +167,7 @@ class WiSafe2ConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             device_id = user_input.get("device_id", "").strip().lower()
 
-            if not device_id or len(device_id) != 6:
+            if not HEX_ID.fullmatch(device_id):
                 errors["device_id"] = "invalid_device_id"
             elif any(d["device_id"] == device_id for d in self._devices):
                 errors["device_id"] = "device_already_exists"
@@ -240,10 +242,15 @@ class WiSafe2OptionsFlow(OptionsFlow):
             elif action == "remove_device":
                 return await self.async_step_remove_device()
             elif action == "save":
-                return self.async_create_entry(
-                    title="",
-                    data={"devices": self._devices},
-                )
+                if not HEX_ID.fullmatch(user_input.get("bridge_radio_id", "a5b813").strip()):
+                    errors["base"] = "invalid_device_id"
+                else:
+                    return self.async_create_entry(
+                        title="",
+                        data={**self.config_entry.options, "devices": self._devices,
+                              "auto_discover": bool(user_input.get("auto_discover", False)),
+                              "bridge_radio_id": user_input.get("bridge_radio_id", "a5b813").strip().lower()},
+                    )
 
         # Build device list for display
         device_count = len(self._devices)
@@ -261,6 +268,8 @@ class WiSafe2OptionsFlow(OptionsFlow):
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    vol.Optional("auto_discover", default=self.config_entry.options.get("auto_discover", False)): selector.BooleanSelector(),
+                    vol.Optional("bridge_radio_id", default=self.config_entry.options.get("bridge_radio_id", "a5b813")): selector.TextSelector(),
                     vol.Required("action", default="save"): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=action_options,
@@ -285,7 +294,7 @@ class WiSafe2OptionsFlow(OptionsFlow):
         if user_input is not None:
             device_id = user_input.get("device_id", "").strip().lower()
 
-            if not device_id or len(device_id) != 6:
+            if not HEX_ID.fullmatch(device_id):
                 errors["device_id"] = "invalid_device_id"
             elif any(d["device_id"] == device_id for d in self._devices):
                 errors["device_id"] = "device_already_exists"
