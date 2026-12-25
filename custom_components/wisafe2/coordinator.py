@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections import Counter, deque
@@ -40,6 +41,13 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def bridge_link(registry, bridge_id: str) -> dict:
+    """Choose the supported parent argument before mutating the registry."""
+    if "via_device_id" in inspect.signature(registry.async_get_or_create).parameters:
+        return {"via_device_id": bridge_id}
+    return {"via_device": (DOMAIN, "bridge")}
+
+
 def get_serial_ports() -> list[str]:
     """Get list of available serial ports."""
     ports = serial.tools.list_ports.comports()
@@ -62,6 +70,8 @@ class WiSafe2Device:
         self.last_event: str | None = None
         self.last_test_result: str | None = None
         self.is_online: bool | None = None
+        self.missing = False
+        self.missing_since = None
         self.fresh = False
         self.last_successful_test: datetime | None = None
         self.fire_active: bool | None = None
@@ -77,6 +87,8 @@ class WiSafe2Device:
     def update_from_message(self, data: dict[str, Any]) -> None:
         """Update device state from a parsed message."""
         self.last_seen = dt_util.utcnow()
+        self.missing = False
+        self.missing_since = None
         self.fresh = True
         self.is_online = True
 
@@ -132,6 +144,8 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         self.unconfigured_devices: dict[str, str | None] = {}
         self._store = Store(hass, 1, f"wisafe2.{config_entry.entry_id}")
         self._stored: dict = {}
+        self.retired = set()
+        self._stop = asyncio.Event()
         self._frame_buffer = LineBuffer()
         self._last_gap_seconds: float | None = None
         self.max_gap_seconds = 0.0
@@ -181,16 +195,22 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.error("Failed to connect to WiSafe2 bridge: %s", err)
             return False
+        self._stop.clear()
         self._running = True
-        self._read_task = self.hass.async_create_task(self._async_read_serial())
+        self._read_task = self.hass.async_create_background_task(
+            self._async_read_serial(), "WiSafe2 serial reader")
         return True
 
     async def async_restore(self) -> None:
         """Restore historical evidence, never live connectivity or clear status."""
         self._stored = await self._store.async_load() or {}
+        self.retired = set(self._stored.get("_retired", [])) - self.devices.keys()
         for device in self.devices.values():
             saved = self._stored.get(device.device_id, {})
-            for key in ("last_seen", "last_successful_test"):
+            device.missing = saved.get("missing", saved.get("last_event") == "MISSING") is True
+            if device.missing:
+                device.is_online = False
+            for key in ("last_seen", "last_successful_test", "missing_since"):
                 value = saved.get(key)
                 if isinstance(value, str):
                     setattr(device, key, dt_util.parse_datetime(value))
@@ -206,12 +226,14 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         for device in self.devices.values():
             record = {key: getattr(device, key) for key in (
                 "battery_status", "base_status", "last_event", "last_test_result",
-                "fire_active", "co_active")}
-            for key in ("last_seen", "last_successful_test"):
+                "fire_active", "co_active", "missing")}
+            for key in ("last_seen", "last_successful_test", "missing_since"):
                 value = getattr(device, key)
                 record[key] = value.isoformat() if value else None
             self._stored[device.device_id] = record
-        self._store.async_delay_save(lambda: self._stored, 5)
+        self._stored["_retired"] = sorted(self.retired)
+        # Copy the mapping so a later update cannot mutate an in-flight save.
+        self._store.async_delay_save(lambda: self._stored.copy(), 5)
 
     def _open_serial_connection(self) -> serial.Serial:
         return serial.Serial(port=self.serial_port, baudrate=self.baud_rate,
@@ -231,10 +253,11 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         self.firmware_version = None
         for device in self.devices.values():
             device.fresh = False
-            device.is_online = None
+            device.is_online = False if device.missing else None
 
     async def async_stop(self) -> None:
         self._running = False
+        self._stop.set()
         # Read has a short timeout; allow the worker to finish before closing.
         if self._read_task:
             await self._read_task
@@ -263,7 +286,10 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
                         pass
                 self._invalidate_transport()
                 self.async_set_updated_data(await self._async_update_data())
-                await asyncio.sleep(backoff)
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=backoff)
+                except asyncio.TimeoutError:
+                    pass
                 backoff = min(backoff * 2, 10)
                 continue
             if chunk:
@@ -304,7 +330,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             if self._last_gap_seconds >= HEARTBEAT_TIMEOUT:
                 for device in self.devices.values():
                     device.fresh = False
-                    device.is_online = None
+                    device.is_online = False if device.missing else None
         self._last_activity = now
         if data.get("radio") in ("ready", "not_ready"):
             self.radio_ready = data["radio"] == "ready"
@@ -313,7 +339,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         if self.radio_ready is False:
             for device in self.devices.values():
                 device.fresh = False
-                device.is_online = None
+                device.is_online = False if device.missing else None
         if kind == "heartbeat":
             self._last_heartbeat = dt_util.utcnow()
         if kind in ("bridge", "status") and isinstance(data.get("firmware"), str):
@@ -335,7 +361,8 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             # FireAngle-style observer: do not silently enrol unidentified radios.
             if len(self.unconfigured_devices) < 128:
                 self.unconfigured_devices[device_id] = data.get("model")
-            if self.config_entry.options.get("auto_discover", False) and data.get("event") != "MISSING":
+            if (self.config_entry.options.get("auto_discover", False)
+                    and device_id not in self.retired and data.get("event") != "MISSING"):
                 self.add_device(device_id, data.get("model"))
                 await self._async_auto_add_device(device_id, data.get("model"))
                 self.unconfigured_devices.pop(device_id, None)
@@ -347,14 +374,15 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
                 return
         device = self._devices[device_id]
         event = data.get("event", "")
+        if not event and "MISSING" in (data.get("battery"), data.get("base")):
+            return
         if event == "MISSING":
             # A supervision report is not proof the missing detector transmitted.
             device.fresh = False
             device.last_event = event
-            if "base" in data:
-                device.base_status = data["base"]
-            if "battery" in data:
-                device.battery_status = data["battery"]
+            if not device.missing:
+                device.missing_since = dt_util.utcnow()
+            device.missing = True
         else:
             device.update_from_message(data)
         if data.get("model") and not device.model_id:
@@ -451,7 +479,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             self._bridge_device.is_online = False
             for device in self.devices.values():
                 device.fresh = False
-                device.is_online = None
+                device.is_online = False if device.missing else None
             _LOGGER.warning("WiSafe2 bridge appears offline")
 
         return {
@@ -552,7 +580,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             manufacturer="FireAngel",
             model=device.name or "Unknown Model",
             name=device.name or f"WiSafe2 Alarm {device_id}",
-            via_device=(DOMAIN, "bridge"),
+            **bridge_link(device_registry, self.bridge_registry_id),
         )
         
         # Dispatch signal to platforms to dynamically create entities

@@ -190,7 +190,6 @@ class WiSafe2DeviceSensorBase(CoordinatorEntity, SensorEntity):
             manufacturer="FireAngel",
             model=device.name or "Unknown Model",
             name=device.name or f"WiSafe2 Alarm {device.device_id}",
-            via_device=(DOMAIN, "bridge"),
         )
 
     @property
@@ -199,6 +198,9 @@ class WiSafe2DeviceSensorBase(CoordinatorEntity, SensorEntity):
         return {
             ATTR_DEVICE_ID: self._device.device_id,
             "historical": True,
+            "bridge_online": self.coordinator.bridge_online,
+            "reported_missing": self._device.missing,
+            "missing_since": self._device.missing_since.isoformat() if self._device.missing_since else None,
             "heard_this_session": self._device.fresh,
             "last_seen": self._device.last_seen.isoformat() if self._device.last_seen else None,
         }

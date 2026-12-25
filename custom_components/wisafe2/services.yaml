@@ -1,0 +1,19 @@
+nano:
+  name: Nano maintenance
+  description: Read bridge status or temporarily release the serial port for the Nano updater.
+  fields:
+    action:
+      required: true
+      name: Operation
+      selector:
+        select:
+          options: [status, pause, resume]
+    port:
+      name: Serial port
+      selector:
+        text:
+    token:
+      name: Maintenance session token
+      selector:
+        text:
+          type: password
