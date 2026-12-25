@@ -18,7 +18,7 @@ from .const import (
     PLATFORMS,
 )
 from .cleanup import LEGACY_IDS, cleanup
-from .coordinator import WiSafe2Coordinator
+from .coordinator import WiSafe2Coordinator, bridge_link
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             manufacturer="FireAngel",
             model=device.name or "Unknown Model",
             name=device.name or f"WiSafe2 Alarm {device_id}",
-            via_device_id=bridge.id,
+            **bridge_link(device_registry, bridge.id),
         )
 
     # Set up platforms

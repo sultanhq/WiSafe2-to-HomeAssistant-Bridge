@@ -291,3 +291,13 @@ class CoordinatorTests(IsolatedAsyncioTestCase):
         self.hass.bus.async_fire.assert_called_once()
         for op in (devices.async_remove_device, entities.async_remove):
             self.assertEqual({call.args[0] for call in op.call_args_list}, expected)
+
+    def test_registry_bridge_link(self):
+        # Arrange - emulate keyword-only registry APIs across HA releases.
+        legacy = SimpleNamespace(async_get_or_create=lambda *, via_device: via_device)
+        modern = SimpleNamespace(async_get_or_create=lambda *, via_device_id, via_device=None: via_device_id)
+        # Act - register each detector using the shared parent selector.
+        results = [r.async_get_or_create(**self.mod.bridge_link(r, "parent-id"))
+                   for r in (legacy, modern)]
+        # Assert - use identifiers on older HA and prefer the registry ID on newer HA.
+        self.assertEqual(results, [("wisafe2", "bridge"), "parent-id"])

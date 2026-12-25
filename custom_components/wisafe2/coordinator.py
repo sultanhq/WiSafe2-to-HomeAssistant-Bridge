@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections import Counter, deque
@@ -38,6 +39,13 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def bridge_link(registry, bridge_id: str) -> dict:
+    """Choose the supported parent argument before mutating the registry."""
+    if "via_device_id" in inspect.signature(registry.async_get_or_create).parameters:
+        return {"via_device_id": bridge_id}
+    return {"via_device": (DOMAIN, "bridge")}
 
 
 def get_serial_ports() -> list[str]:
@@ -572,7 +580,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             manufacturer="FireAngel",
             model=device.name or "Unknown Model",
             name=device.name or f"WiSafe2 Alarm {device_id}",
-            via_device_id=self.bridge_registry_id,
+            **bridge_link(device_registry, self.bridge_registry_id),
         )
         
         # Dispatch signal to platforms to dynamically create entities
