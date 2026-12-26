@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
+from .control import SILENCE
 from .coordinator import WiSafe2Coordinator
 
 
@@ -43,8 +44,28 @@ class WiSafe2ButtonBase(CoordinatorEntity, ButtonEntity):
 
     @property
     def available(self) -> bool:
-        """Preserve registered IDs but never enable radio commands in passive mode."""
-        return False
+        return self.command is not None and self.coordinator.controls_ready
+
+    command = None
+
+    async def async_press(self):
+        context = self._context
+        if not context or not context.user_id or context.parent_id:
+            raise HomeAssistantError("Use the button directly as an administrator")
+        user = await self.hass.auth.async_get_user(context.user_id)
+        if not user or not user.is_admin:
+            raise HomeAssistantError("Administrator required")
+        try:
+            if self.command in SILENCE:
+                code = self.coordinator.request_confirmation(self.command, user.id)
+                raise HomeAssistantError(
+                    f"No command sent. For a verified false alarm only, run "
+                    f"wisafe2.confirm_silence with command {self.command} and code {code} "
+                    "within 30 seconds. Never silence a suspected emergency."
+                )
+            await self.coordinator.send_control(self.command)
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
 
     def __init__(
         self,
@@ -62,7 +83,7 @@ class WiSafe2ButtonBase(CoordinatorEntity, ButtonEntity):
 class WiSafe2TestCOButton(WiSafe2ButtonBase):
     """Test CO button."""
 
-    _attr_name = "Test CO Alarms"
+    _attr_name = "Sound CO Alarms"
     _attr_icon = "mdi:molecule-co"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -75,15 +96,13 @@ class WiSafe2TestCOButton(WiSafe2ButtonBase):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_test_co"
 
-    async def async_press(self) -> None:
-        """Handle the button press."""
-        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
+    command = 'sound_co'
 
 
 class WiSafe2TestSmokeButton(WiSafe2ButtonBase):
     """Test Smoke button."""
 
-    _attr_name = "Test Smoke Alarms"
+    _attr_name = "Sound Smoke Alarms"
     _attr_icon = "mdi:fire"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -96,15 +115,13 @@ class WiSafe2TestSmokeButton(WiSafe2ButtonBase):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_test_smoke"
 
-    async def async_press(self) -> None:
-        """Handle the button press."""
-        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
+    command = 'sound_fire'
 
 
 class WiSafe2TestAllButton(WiSafe2ButtonBase):
     """Test All Alarms button."""
 
-    _attr_name = "Test All Alarms"
+    _attr_name = "Sound All Alarms"
     _attr_icon = "mdi:shield-check"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -117,9 +134,7 @@ class WiSafe2TestAllButton(WiSafe2ButtonBase):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_test_all"
 
-    async def async_press(self) -> None:
-        """Handle the button press."""
-        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
+    command = 'sound_combined'
 
 
 class WiSafe2SilenceCOButton(WiSafe2ButtonBase):
@@ -137,9 +152,7 @@ class WiSafe2SilenceCOButton(WiSafe2ButtonBase):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_silence_co"
 
-    async def async_press(self) -> None:
-        """Handle the button press."""
-        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
+    command = 'silence_co'
 
 
 class WiSafe2SilenceSmokeButton(WiSafe2ButtonBase):
@@ -157,9 +170,7 @@ class WiSafe2SilenceSmokeButton(WiSafe2ButtonBase):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_silence_smoke"
 
-    async def async_press(self) -> None:
-        """Handle the button press."""
-        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
+    command = 'silence_fire'
 
 
 class WiSafe2GetPairingButton(WiSafe2ButtonBase):
@@ -178,9 +189,7 @@ class WiSafe2GetPairingButton(WiSafe2ButtonBase):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_get_pairing"
 
-    async def async_press(self) -> None:
-        """Handle the button press."""
-        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
+    command = 'pairing_state'
 
 
 class WiSafe2StartPairingButton(WiSafe2ButtonBase):
@@ -199,6 +208,4 @@ class WiSafe2StartPairingButton(WiSafe2ButtonBase):
         super().__init__(coordinator, config_entry)
         self._attr_unique_id = f"{config_entry.entry_id}_start_pairing"
 
-    async def async_press(self) -> None:
-        """Handle the button press."""
-        raise HomeAssistantError("WiSafe2 is in passive monitoring mode")
+    command = None

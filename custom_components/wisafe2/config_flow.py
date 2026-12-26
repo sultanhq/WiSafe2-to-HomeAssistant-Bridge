@@ -248,6 +248,7 @@ class WiSafe2OptionsFlow(OptionsFlow):
                     return self.async_create_entry(
                         title="",
                         data={**self.config_entry.options, "devices": self._devices,
+                              "active_control": user_input.get("active_control") is True,
                               "auto_discover": bool(user_input.get("auto_discover", False)),
                               "bridge_radio_id": user_input.get("bridge_radio_id", "a5b813").strip().lower()},
                     )
@@ -268,6 +269,7 @@ class WiSafe2OptionsFlow(OptionsFlow):
             step_id="init",
             data_schema=vol.Schema(
                 {
+                    vol.Optional("active_control", default=self.config_entry.options.get("active_control", False)): selector.BooleanSelector(),
                     vol.Optional("auto_discover", default=self.config_entry.options.get("auto_discover", False)): selector.BooleanSelector(),
                     vol.Optional("bridge_radio_id", default=self.config_entry.options.get("bridge_radio_id", "a5b813")): selector.TextSelector(),
                     vol.Required("action", default="save"): selector.SelectSelector(
