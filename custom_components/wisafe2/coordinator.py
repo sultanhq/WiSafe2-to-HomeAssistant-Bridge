@@ -19,6 +19,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers.storage import Store
+from .control import Controls
 from .protocol import LineBuffer, decode
 from homeassistant.util import dt as dt_util
 
@@ -105,7 +106,7 @@ class WiSafe2Device:
             self.last_test_result = data["test_result"]
 
 
-class WiSafe2Coordinator(DataUpdateCoordinator):
+class WiSafe2Coordinator(Controls, DataUpdateCoordinator):
     """Coordinator to manage WiSafe2 bridge communication."""
 
     def __init__(
@@ -140,6 +141,8 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         self._last_activity: float | None = None
         self.bridge_radio_id = str(config_entry.options.get("bridge_radio_id", "a5b813")).lower()
         self.rejected = Counter()
+        self.invalid_reasons = Counter()
+        self.init_controls()
         self.recent_frames = deque(maxlen=32)
         self.unconfigured_devices: dict[str, str | None] = {}
         self._store = Store(hass, 1, f"wisafe2.{config_entry.entry_id}")
@@ -237,7 +240,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
 
     def _open_serial_connection(self) -> serial.Serial:
         return serial.Serial(port=self.serial_port, baudrate=self.baud_rate,
-                             timeout=0.1, exclusive=True)
+                             timeout=0.1, write_timeout=1, exclusive=True)
 
     def _invalidate_transport(self) -> None:
         """Discard pending bytes only when the serial stream ends."""
@@ -247,6 +250,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
     def _invalidate_session(self) -> None:
         """Keep bytes already buffered after the session boundary."""
         self._last_activity = None
+        self.reset_controls()
         self._last_heartbeat = None
         self.radio_ready = None
         self.protocol_version = None
@@ -258,6 +262,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
     async def async_stop(self) -> None:
         self._running = False
         self._stop.set()
+        self.reset_controls()
         # Read has a short timeout; allow the worker to finish before closing.
         if self._read_task:
             await self._read_task
@@ -312,6 +317,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             version, kind, data = decode(line)
         except (ValueError, TypeError) as err:
             self.rejected["invalid frame"] += 1
+            self.invalid_reasons["invalid JSON" if isinstance(err, json.JSONDecodeError) else str(err)[:64]] += 1
             _LOGGER.debug("Rejected WiSafe2 frame: %s", err)
             return
         if self.protocol_version is not None and version != self.protocol_version:
@@ -328,6 +334,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
             self._last_gap_seconds = now - self._last_activity
             self.max_gap_seconds = max(self.max_gap_seconds, self._last_gap_seconds)
             if self._last_gap_seconds >= HEARTBEAT_TIMEOUT:
+                self.reset_controls()
                 for device in self.devices.values():
                     device.fresh = False
                     device.is_online = False if device.missing else None
@@ -337,6 +344,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         if kind == "error" and data.get("code") == "radio_init_failed":
             self.radio_ready = False
         if self.radio_ready is False:
+            self.reset_controls()
             for device in self.devices.values():
                 device.fresh = False
                 device.is_online = False if device.missing else None
@@ -347,6 +355,7 @@ class WiSafe2Coordinator(DataUpdateCoordinator):
         self._bridge_online = self.bridge_online
         self._bridge_device.last_seen = dt_util.utcnow()
         self._last_message = line
+        self.receive_result(kind, data)
         self.recent_frames.append({"received": dt_util.utcnow().isoformat(), "frame": line})
         if kind == "event":
             await self._handle_json_message(data)

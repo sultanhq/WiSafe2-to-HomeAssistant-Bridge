@@ -301,3 +301,97 @@ class CoordinatorTests(IsolatedAsyncioTestCase):
                    for r in (legacy, modern)]
         # Assert - use identifiers on older HA and prefer the registry ID on newer HA.
         self.assertEqual(results, [("wisafe2", "bridge"), "parent-id"])
+
+    async def prepare_controls(self):
+        import json
+        self.entry.options["active_control"] = True
+        self.c._running = True
+        self.c._serial = mock.Mock()
+        await self.c._process_line('{"type":"heartbeat","radio":"ready"}')
+
+        async def executor(write):
+            payload = write()
+            return payload
+
+        def transmit(payload):
+            request = json.loads(payload)
+            self.assertTrue(payload.endswith(b"\n"))
+            self.c.receive_result("command_result", dict(request, id=-1, result="accepted"))
+            self.assertFalse(self.c.pending[2].done())
+            self.c.receive_result("command_result", dict(request, result=self.reply))
+            return len(payload)
+
+        self.reply = "accepted"
+        self.c._serial.write.side_effect = transmit
+        self.hass.async_add_executor_job = executor
+
+    async def test_control_pairing_and_sound(self):
+        # Arrange - a ready Protocol 2 radio.
+        await self.prepare_controls()
+        # Act - receive bridge acknowledgements.
+        sound = await self.c.send_control("sound_fire")
+        self.reply = "paired"
+        pairing = await self.c.send_control("pairing_state")
+        # Assert - no physical detector test is fabricated.
+        self.assertEqual((sound, pairing), ("accepted", "paired"))
+        self.assertIsNone(self.d.last_successful_test)
+        self.assertEqual(self.c._serial.write.call_count, 2)
+
+    async def test_control_gates(self):
+        # Arrange - start ready and opt out.
+        await self.prepare_controls()
+        self.entry.options["active_control"] = False
+        # Act - attempt passive, unsupported, busy, offline and legacy writes.
+        with self.assertRaises(ValueError):
+            await self.c.send_control("sound_fire")
+        self.entry.options["active_control"] = True
+        for command in ("pairing", "emergency", "7~"):
+            with self.assertRaises(ValueError):
+                await self.c.send_control(command)
+        self.c.pending = object()
+        self.assertFalse(self.c.controls_ready)
+        self.c.pending = None
+        for frame in ('{"type":"heartbeat","radio":"not_ready"}', '{"heartBeat":"1"}'):
+            await self.c._process_line(frame)
+            with self.assertRaises(ValueError):
+                await self.c.send_control("sound_co")
+        # Assert - no bytes written.
+        self.c._serial.write.assert_not_called()
+
+    async def test_one_time_silence(self):
+        # Arrange - a manual request scoped to one user and command.
+        await self.prepare_controls()
+        issue = lambda: self.c.request_confirmation("silence_fire", "admin")
+        # Act - reject wrong user, command, stale session and expired code.
+        for command, user in (("silence_fire", "other"), ("silence_co", "admin")):
+            with self.assertRaises(ValueError):
+                await self.c.send_control(command, user, issue())
+        code = issue()
+        self.c.reset_controls()
+        with self.assertRaises(ValueError):
+            await self.c.send_control("silence_fire", "admin", code)
+        with mock.patch("wisafe_test.control.monotonic", return_value=0):
+            code = issue()
+        with mock.patch("wisafe_test.control.monotonic", return_value=31):
+            with self.assertRaises(ValueError):
+                await self.c.send_control("silence_fire", "admin", code)
+        code = issue()
+        await self.c.send_control("silence_fire", "admin", code)
+        # Assert - only one confirmed request succeeds, replay fails.
+        with self.assertRaises(ValueError):
+            await self.c.send_control("silence_fire", "admin", code)
+        self.c._serial.write.assert_called_once()
+
+    async def test_no_retry_or_false_success(self):
+        # Arrange - a timed out radio and a malformed frame.
+        await self.prepare_controls()
+        self.reply = "timeout"
+        # Act - process both.
+        await self.c._process_line("corrupt")
+        with self.assertRaises(ValueError):
+            await self.c.send_control("sound_combined")
+        # Assert - one write and diagnostic evidence.
+        self.assertEqual(self.c.invalid_reasons["invalid JSON"], 1)
+        self.assertEqual(self.c.last_command["result"], "timeout")
+        self.assertIsNone(self.c.pending)
+        self.c._serial.write.assert_called_once()

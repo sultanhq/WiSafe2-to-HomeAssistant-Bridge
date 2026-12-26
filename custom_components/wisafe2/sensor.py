@@ -99,7 +99,9 @@ class WiSafe2BridgeStatusSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         c = self.coordinator
         return {
-            "monitoring_mode": "passive",
+            "monitoring_mode": "active" if c.config_entry.options.get("active_control") is True else "passive",
+            "last_command": c.last_command,
+            "invalid_reasons": dict(c.invalid_reasons),
             "bridge_radio_id": c.bridge_radio_id,
             "protocol_version": c.protocol_version,
             "firmware_version": c.firmware_version,

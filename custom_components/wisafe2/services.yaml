@@ -17,3 +17,18 @@ nano:
       selector:
         text:
           type: password
+confirm_silence:
+  name: Confirm alarm silence
+  description: Only for a verified false alarm. Never silence a suspected emergency. Requires the same administrator and a fresh code from the matching button.
+  fields:
+    command:
+      required: true
+      name: Command
+      selector:
+        select:
+          options: [silence_fire, silence_co]
+    code:
+      required: true
+      name: One-time code
+      selector:
+        text:

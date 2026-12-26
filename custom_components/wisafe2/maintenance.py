@@ -57,4 +57,20 @@ def register(hass):
                         firmware=c.firmware_version, online=c.bridge_online,
                         radio=c.radio_ready, paused=bool(getattr(c, "maintenance", None)))
 
+    async def confirm(call):
+        if not call.context.user_id or call.context.parent_id:
+            raise HomeAssistantError("Manual confirmation required")
+        user = await hass.auth.async_get_user(call.context.user_id)
+        if not user or not user.is_admin:
+            raise HomeAssistantError("Administrator required")
+        command = call.data.get("command")
+        if command not in ("silence_fire", "silence_co") or len(hass.data[DOMAIN]) != 1:
+            raise HomeAssistantError("Select one silence command on a single bridge")
+        c = next(iter(hass.data[DOMAIN].values()))
+        try:
+            await c.send_control(command, user.id, call.data.get("code"))
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    hass.services.async_register(DOMAIN, "confirm_silence", confirm)
     hass.services.async_register(DOMAIN, "nano", handle, supports_response=SupportsResponse.ONLY)
